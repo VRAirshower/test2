@@ -8,10 +8,37 @@
     <link rel="stylesheet" href="TemplateData/style.css">
     <script id="nagano-webaudio-unlock">
       (function() {
+        if (!document.querySelector('meta[name="viewport"]')) {
+          var initVp = document.createElement('meta');
+          initVp.id = 'nagano-ipad-fs-viewport';
+          initVp.name = 'viewport';
+          initVp.content = 'width=device-width, initial-scale=1.0, viewport-fit=cover';
+          document.head.appendChild(initVp);
+        }
+
         var trackedContexts = [];
         var warmedContexts = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
-        var htmlAudioUnlocked = false;
+        var hookedContexts = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+        var htmlAudioPlaying = false;
         var silentAudioEl = null;
+
+        function registerContext(ctx) {
+          if (!ctx) return;
+          if (trackedContexts.indexOf(ctx) === -1) {
+            trackedContexts.push(ctx);
+          }
+          if (hookedContexts && !hookedContexts.has(ctx) && typeof ctx.addEventListener === 'function') {
+            hookedContexts.add(ctx);
+            ctx.addEventListener('statechange', function() {
+              if (!document.hidden && (ctx.state === 'suspended' || ctx.state === 'interrupted')) {
+                try {
+                  var p = ctx.resume();
+                  if (p && typeof p.catch === 'function') p.catch(function() {});
+                } catch (_) {}
+              }
+            });
+          }
+        }
 
         var OrigAC = window.AudioContext || window.webkitAudioContext;
         if (OrigAC && !OrigAC.__naganoWrapped) {
@@ -19,7 +46,7 @@
             var WrappedAC = class extends OrigAC {
               constructor() {
                 super(...arguments);
-                trackedContexts.push(this);
+                registerContext(this);
               }
             };
             WrappedAC.__naganoWrapped = true;
@@ -29,7 +56,9 @@
         }
 
         function buildSilentWavUrl() {
-          var samples = 320;
+          // 1.0s @ 8000 Hz 8-bit unsigned silence (value 128) looped continuously so
+          // iOS/iPadOS Safari keeps AVAudioSession in Playback even when hardware Silent Mode is ON.
+          var samples = 8000;
           var buf = new Uint8Array(44 + samples);
           var str = function(off, s) { for (var i = 0; i < s.length; i++) buf[off + i] = s.charCodeAt(i); };
           var u32 = function(off, v) { buf[off] = v & 255; buf[off+1] = (v >> 8) & 255; buf[off+2] = (v >> 16) & 255; buf[off+3] = (v >> 24) & 255; };
@@ -42,6 +71,21 @@
           return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
         }
 
+        function warmContextWithSilentBuffer(ctx) {
+          if (!ctx || ctx.state === 'closed') return;
+          if (warmedContexts && warmedContexts.has(ctx) && ctx.state === 'running') return;
+          try {
+            var b = ctx.createBuffer(1, 1, 22050);
+            var src = ctx.createBufferSource();
+            src.buffer = b;
+            src.connect(ctx.destination);
+            src.start(0);
+            if (warmedContexts && ctx.state === 'running') {
+              warmedContexts.add(ctx);
+            }
+          } catch (_) {}
+        }
+
         function unlockAndResumeAudio(isTrustedEndGesture) {
           try {
             if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
@@ -49,18 +93,23 @@
             }
           } catch (_) {}
 
-          if (isTrustedEndGesture && !htmlAudioUnlocked) {
+          if (isTrustedEndGesture) {
             try {
               if (!silentAudioEl) {
                 silentAudioEl = new Audio(buildSilentWavUrl());
+                silentAudioEl.loop = true;
+                silentAudioEl.preload = 'auto';
                 silentAudioEl.setAttribute('playsinline', 'true');
+                silentAudioEl.setAttribute('webkit-playsinline', 'true');
                 silentAudioEl.volume = 0.01;
               }
-              var p = silentAudioEl.play();
-              if (p && typeof p.then === 'function') {
-                p.then(function() { htmlAudioUnlocked = true; }).catch(function() {});
-              } else {
-                htmlAudioUnlocked = true;
+              if (silentAudioEl.paused || !htmlAudioPlaying) {
+                var p = silentAudioEl.play();
+                if (p && typeof p.then === 'function') {
+                  p.then(function() { htmlAudioPlaying = true; }).catch(function() { htmlAudioPlaying = false; });
+                } else {
+                  htmlAudioPlaying = true;
+                }
               }
             } catch (_) {}
           }
@@ -68,19 +117,17 @@
           for (var i = 0; i < trackedContexts.length; i++) {
             var ctx = trackedContexts[i];
             if (!ctx || ctx.state === 'closed') continue;
+            registerContext(ctx);
             try {
               if (ctx.state !== 'running') {
                 var r = ctx.resume();
-                if (r && typeof r.catch === 'function') r.catch(function() {});
+                if (r && typeof r.then === 'function') {
+                  (function(targetCtx) {
+                    r.then(function() { warmContextWithSilentBuffer(targetCtx); }).catch(function() {});
+                  })(ctx);
+                }
               }
-              if (warmedContexts && !warmedContexts.has(ctx)) {
-                var b = ctx.createBuffer(1, 1, 22050);
-                var src = ctx.createBufferSource();
-                src.buffer = b;
-                src.connect(ctx.destination);
-                src.start(0);
-                if (ctx.state === 'running') warmedContexts.add(ctx);
-              }
+              warmContextWithSilentBuffer(ctx);
             } catch (_) {}
           }
         }
@@ -92,7 +139,14 @@
           window.addEventListener(ev, function() { unlockAndResumeAudio(true); }, { capture: true, passive: true });
         });
         document.addEventListener('visibilitychange', function() {
-          if (!document.hidden) unlockAndResumeAudio(false);
+          if (document.hidden) {
+            if (silentAudioEl && !silentAudioEl.paused) {
+              try { silentAudioEl.pause(); } catch (_) {}
+              htmlAudioPlaying = false;
+            }
+          } else {
+            unlockAndResumeAudio(false);
+          }
         });
       })();
     </script>
@@ -136,21 +190,21 @@
         position: fixed;
         right: max(12px, env(safe-area-inset-right, 12px));
         bottom: max(12px, env(safe-area-inset-bottom, 12px));
-        width: 38px;
-        height: 38px;
+        width: 40px;
+        height: 40px;
         padding: 0;
         margin: 0;
         border-radius: 10px;
-        border: 1px solid rgba(255, 255, 255, 0.34);
-        background: rgba(16, 20, 26, 0.66);
+        border: 1.5px solid rgba(92, 196, 255, 0.78);
+        background: rgba(8, 28, 62, 0.78);
         -webkit-backdrop-filter: blur(8px);
         backdrop-filter: blur(8px);
-        color: rgba(255, 255, 255, 0.94);
+        color: rgba(246, 251, 255, 0.96);
         align-items: center;
         justify-content: center;
         cursor: pointer;
-        z-index: 10002;
-        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+        z-index: 2147483647;
+        box-shadow: 0 2px 12px rgba(0, 12, 36, 0.48);
         touch-action: manipulation;
         -webkit-tap-highlight-color: transparent;
       }
@@ -158,7 +212,7 @@
         display: flex;
       }
       #unity-canvas {
-        background: #0d1119 !important;
+        background: #061226 !important;
       }
       #unity-loading-bar.nagano-has-loading-guide {
         position: absolute !important;
@@ -169,7 +223,7 @@
         height: calc(100% - 38px) !important;
         box-sizing: border-box !important;
         padding: 12px 16px 10px 16px !important;
-        background: radial-gradient(circle at 50% 42%, #181b22 0%, #0b0d12 100%) !important;
+        background: radial-gradient(circle at 50% 42%, #0d2752 0%, #050e20 100%) !important;
         z-index: 25 !important;
         text-align: center !important;
       }
@@ -185,7 +239,7 @@
         max-height: calc(100% - 62px);
         margin: 0 auto;
         object-fit: contain;
-        filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.56));
+        filter: drop-shadow(0 8px 24px rgba(0, 6, 20, 0.62));
         user-select: none;
         -webkit-user-drag: none;
       }
@@ -203,34 +257,34 @@
       #nagano-start-app-btn {
         position: relative;
         overflow: hidden;
-        min-width: 232px;
-        height: 44px;
-        padding: 0 28px;
+        min-width: 240px;
+        height: 46px;
+        padding: 0 30px;
         border-radius: 12px;
-        border: 1.5px solid rgba(255, 255, 255, 0.26);
-        background: rgba(26, 29, 37, 0.92);
-        color: rgba(232, 236, 242, 0.84);
-        font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif;
-        font-size: 16px;
+        border: 1.5px solid rgba(92, 196, 255, 0.45);
+        background: rgba(10, 32, 68, 0.92);
+        color: rgba(230, 242, 255, 0.88);
+        font-family: -apple-system, BlinkMacSystemFont, "Noto Sans JP", "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif;
+        font-size: 18px;
         font-weight: 700;
         letter-spacing: 0.06em;
         cursor: not-allowed;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+        box-shadow: 0 4px 14px rgba(0, 8, 28, 0.45);
         transition: background 0.25s ease, color 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease, transform 0.14s ease;
         user-select: none;
         -webkit-tap-highlight-color: transparent;
       }
       #nagano-start-app-btn.is-ready {
         cursor: pointer;
-        border-color: rgba(255, 255, 255, 0.96);
-        background: #f6f8fb;
-        color: #14161c;
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.40) inset;
+        border-color: rgba(188, 236, 255, 0.96);
+        background: linear-gradient(180deg, #1aa3ff 0%, #0080f0 100%);
+        color: #ffffff;
+        box-shadow: 0 6px 20px rgba(0, 96, 220, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.28) inset;
       }
       #nagano-start-app-btn.is-ready:hover {
         transform: translateY(-1px);
-        background: #ffffff;
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.54), 0 0 0 1px rgba(255, 255, 255, 0.50) inset;
+        background: linear-gradient(180deg, #33b0ff 0%, #008cff 100%);
+        box-shadow: 0 8px 24px rgba(0, 112, 240, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.38) inset;
       }
       #nagano-start-app-btn.is-ready:active {
         transform: translateY(1px) scale(0.985);
@@ -241,7 +295,7 @@
         top: 0;
         bottom: 0;
         width: 0%;
-        background: linear-gradient(90deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.28) 100%);
+        background: linear-gradient(90deg, rgba(0, 140, 255, 0.34) 0%, rgba(72, 192, 255, 0.56) 100%);
         transition: width 0.16s ease-out, opacity 0.24s ease;
         pointer-events: none;
       }
@@ -263,7 +317,7 @@
     <div id="unity-container" class="unity-desktop">
       <canvas id="unity-canvas" width=960 height=600></canvas>
       <div id="unity-loading-bar" class="nagano-has-loading-guide" data-ready="0" data-started="0">
-        <img id="nagano-loading-guide-img" src="TemplateData/guide_loading_screen.png" alt="アプリのつかいかた ＆ コズミックレイとは？" />
+        <img id="nagano-loading-guide-img" src="TemplateData/guide_loading_screen.png" alt="アプリのつかいかた" />
         <div id="unity-logo" style="display:none"></div>
         <div id="unity-progress-bar-empty" style="display:none">
           <div id="unity-progress-bar-full"></div>
@@ -315,11 +369,11 @@
       }
 
       var buildUrl = "Build";
-      var loaderUrl = buildUrl + "/Test2Commentary-20261212-220253-881.loader.js";
+      var loaderUrl = buildUrl + "/Test2Commentary-20261213-160620-802.loader.js";
       var config = {
-        dataUrl: buildUrl + "/Test2Commentary-20261212-220253-881.data.unityweb",
-        frameworkUrl: buildUrl + "/Test2Commentary-20261212-220253-881.framework.js.unityweb",
-        codeUrl: buildUrl + "/Test2Commentary-20261212-220253-881.wasm.unityweb",
+        dataUrl: buildUrl + "/Test2Commentary-20261213-160620-802.data.unityweb",
+        frameworkUrl: buildUrl + "/Test2Commentary-20261213-160620-802.framework.js.unityweb",
+        codeUrl: buildUrl + "/Test2Commentary-20261213-160620-802.wasm.unityweb",
         streamingAssetsUrl: "StreamingAssets",
         companyName: "DefaultCompany",
         productName: "Nagano",
@@ -334,7 +388,7 @@
       // the canvas DOM size and WebGL render target sizes yourself.
       // config.matchWebGLToCanvasSize = false;
 
-      if (/iPhone|iPod|Android/i.test(navigator.userAgent)) {
+      if (false /* Safari & Chrome start in windowed mode with fullscreen toggle */) {
         // Mobile device style: fill the whole browser client area with the game canvas:
 
         var meta = document.createElement('meta');
@@ -389,16 +443,16 @@
               }, 220);
             }
             naganoStartBtn.addEventListener("click", naganoDismissLoading);
-            naganoStartBtn.addEventListener("touchend", function(ev) {
-              ev.preventDefault();
+            naganoStartBtn.addEventListener("touchend", function() {
               naganoDismissLoading();
-            }, { passive: false });
+            }, { passive: true });
           } else {
             loadingBar.style.display = "none";
           }
-          var isIpadBrowser = /iPad/i.test(navigator.userAgent) ||
+          var isIpadOrIosBrowser = /iPad|iPhone|iPod/i.test(navigator.userAgent) ||
             (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
-          var ipadFullscreenActive = false;
+          var unifiedFullscreenActive = false;
+          var syncingNativeFullscreenExit = false;
           var exitFsBtn = document.createElement('button');
           exitFsBtn.id = 'nagano-exit-fullscreen-btn';
           exitFsBtn.type = 'button';
@@ -407,11 +461,44 @@
           exitFsBtn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5"/></svg>';
           document.body.appendChild(exitFsBtn);
 
-          function syncIpadFullscreenSize() {
-            if (!ipadFullscreenActive) return;
+          function getViewportCssPixels() {
             var vv = window.visualViewport;
-            var vw = Math.round((vv && Math.abs((vv.scale || 1) - 1) < 0.05 ? vv.width : 0) || window.innerWidth || 960);
-            var vh = Math.round((vv && Math.abs((vv.scale || 1) - 1) < 0.05 ? vv.height : 0) || window.innerHeight || 600);
+            if (vv && vv.width > 0 && vv.height > 0) {
+              var s = (isIpadOrIosBrowser && vv.scale && isFinite(vv.scale) && vv.scale > 0.1) ? vv.scale : 1;
+              return [Math.round(vv.width * s), Math.round(vv.height * s)];
+            }
+            var docEl = document.documentElement;
+            var cw = docEl ? docEl.clientWidth : 0;
+            var ch = docEl ? docEl.clientHeight : 0;
+            return [
+              Math.round(cw || window.innerWidth || 960),
+              Math.round(ch || window.innerHeight || 600)
+            ];
+          }
+
+          function syncWindowedSize() {
+            if (unifiedFullscreenActive) return;
+            var vpSize = getViewportCssPixels();
+            var availW = Math.max(300, vpSize[0] - 12);
+            var availH = Math.max(220, vpSize[1] - 46);
+            if (availW >= 960 && availH >= 600) {
+              canvas.style.width = '960px';
+              canvas.style.height = '600px';
+            } else {
+              var fitScale = Math.min(availW / 960, availH / 600, 1);
+              canvas.style.width = Math.max(280, Math.round(960 * fitScale)) + 'px';
+              canvas.style.height = Math.max(200, Math.round(600 * fitScale)) + 'px';
+            }
+          }
+
+          function syncUnifiedFullscreenSize() {
+            if (!unifiedFullscreenActive) {
+              syncWindowedSize();
+              return;
+            }
+            var vpSize = getViewportCssPixels();
+            var vw = vpSize[0];
+            var vh = vpSize[1];
             window.scrollTo(0, 0);
             container.style.width = vw + 'px';
             container.style.height = vh + 'px';
@@ -419,83 +506,129 @@
             canvas.style.height = vh + 'px';
           }
 
-          function enterIpadInBrowserFullscreen() {
-            if (ipadFullscreenActive) return;
-            ipadFullscreenActive = true;
-            var vp = document.getElementById('nagano-ipad-fs-viewport');
-            if (!vp) {
-              vp = document.createElement('meta');
-              vp.id = 'nagano-ipad-fs-viewport';
-              vp.name = 'viewport';
-              vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
-              document.head.appendChild(vp);
-            }
-            document.documentElement.classList.add('nagano-ipad-fullscreen');
-            document.body.classList.add('nagano-ipad-fullscreen');
-            syncIpadFullscreenSize();
-            requestAnimationFrame(syncIpadFullscreenSize);
-            setTimeout(syncIpadFullscreenSize, 60);
-            setTimeout(syncIpadFullscreenSize, 220);
+          function getActiveNativeFullscreenElement() {
+            return document.fullscreenElement || document.webkitFullscreenElement || null;
           }
 
-          function exitIpadInBrowserFullscreen() {
-            if (!ipadFullscreenActive) return;
-            ipadFullscreenActive = false;
-            document.documentElement.classList.remove('nagano-ipad-fullscreen');
-            document.body.classList.remove('nagano-ipad-fullscreen');
-            var vp = document.getElementById('nagano-ipad-fs-viewport');
-            if (vp && vp.parentNode) {
-              vp.parentNode.removeChild(vp);
+          function enterUnifiedFullscreen() {
+            if (!unifiedFullscreenActive) {
+              unifiedFullscreenActive = true;
+              var vp = document.getElementById('nagano-ipad-fs-viewport') || document.querySelector('meta[name="viewport"]');
+              if (!vp) {
+                vp = document.createElement('meta');
+                vp.id = 'nagano-ipad-fs-viewport';
+                vp.name = 'viewport';
+                document.head.appendChild(vp);
+              }
+              vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
+              document.documentElement.classList.add('nagano-ipad-fullscreen');
+              document.body.classList.add('nagano-ipad-fullscreen');
+              syncUnifiedFullscreenSize();
+              requestAnimationFrame(syncUnifiedFullscreenSize);
+              setTimeout(syncUnifiedFullscreenSize, 60);
+              setTimeout(syncUnifiedFullscreenSize, 220);
             }
-            container.style.width = '';
-            container.style.height = '';
-            canvas.style.width = '960px';
-            canvas.style.height = '600px';
+
+            if (!isIpadOrIosBrowser && !getActiveNativeFullscreenElement()) {
+              var rootEl = document.documentElement;
+              var reqFs = rootEl.requestFullscreen || rootEl.webkitRequestFullscreen;
+              if (reqFs) {
+                try {
+                  var p = reqFs.call(rootEl, { navigationUI: 'hide' });
+                  if (p && typeof p.catch === 'function') {
+                    p.catch(function() {});
+                  }
+                } catch (_) {}
+              }
+            }
+          }
+
+          function exitUnifiedFullscreen(skipNativeExit) {
+            if (unifiedFullscreenActive) {
+              unifiedFullscreenActive = false;
+              document.documentElement.classList.remove('nagano-ipad-fullscreen');
+              document.body.classList.remove('nagano-ipad-fullscreen');
+              var vp = document.getElementById('nagano-ipad-fs-viewport') || document.querySelector('meta[name="viewport"]');
+              if (vp) {
+                vp.content = 'width=device-width, initial-scale=1.0, viewport-fit=cover';
+              }
+              container.style.width = '';
+              container.style.height = '';
+              syncWindowedSize();
+              requestAnimationFrame(syncWindowedSize);
+              setTimeout(syncWindowedSize, 80);
+            }
+
+            if (!skipNativeExit && getActiveNativeFullscreenElement() && !syncingNativeFullscreenExit) {
+              var exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+              if (exitFs) {
+                syncingNativeFullscreenExit = true;
+                try {
+                  var ep = exitFs.call(document);
+                  if (ep && typeof ep.finally === 'function') {
+                    ep.finally(function() { syncingNativeFullscreenExit = false; });
+                  } else {
+                    syncingNativeFullscreenExit = false;
+                  }
+                } catch (_) {
+                  syncingNativeFullscreenExit = false;
+                }
+              }
+            }
           }
 
           exitFsBtn.addEventListener('click', function(e) {
             e.stopPropagation();
-            exitIpadInBrowserFullscreen();
+            exitUnifiedFullscreen(false);
           });
           exitFsBtn.addEventListener('touchend', function(e) {
             e.preventDefault();
             e.stopPropagation();
-            exitIpadInBrowserFullscreen();
+            exitUnifiedFullscreen(false);
           }, { passive: false });
 
-          if (isIpadBrowser) {
-            document.addEventListener('touchmove', function(e) {
-              if (ipadFullscreenActive && e.target !== exitFsBtn && !exitFsBtn.contains(e.target)) {
-                e.preventDefault();
-              }
-            }, { passive: false });
-            document.addEventListener('gesturestart', function(e) {
-              if (ipadFullscreenActive) e.preventDefault();
-            }, { passive: false });
-            document.addEventListener('gesturechange', function(e) {
-              if (ipadFullscreenActive) e.preventDefault();
-            }, { passive: false });
-            window.addEventListener('resize', syncIpadFullscreenSize);
-            window.addEventListener('orientationchange', function() {
-              setTimeout(syncIpadFullscreenSize, 80);
-              setTimeout(syncIpadFullscreenSize, 260);
-            });
-            if (window.visualViewport) {
-              window.visualViewport.addEventListener('resize', syncIpadFullscreenSize);
-              window.visualViewport.addEventListener('scroll', syncIpadFullscreenSize);
+          function onNativeFullscreenChange() {
+            if (!getActiveNativeFullscreenElement() && unifiedFullscreenActive && !isIpadOrIosBrowser) {
+              exitUnifiedFullscreen(true);
+            } else {
+              syncUnifiedFullscreenSize();
             }
-            document.addEventListener('keydown', function(e) {
-              if (ipadFullscreenActive && e.key === 'Escape') {
-                exitIpadInBrowserFullscreen();
-              }
-            });
           }
+          document.addEventListener('fullscreenchange', onNativeFullscreenChange);
+          document.addEventListener('webkitfullscreenchange', onNativeFullscreenChange);
+
+          document.addEventListener('touchmove', function(e) {
+            if (unifiedFullscreenActive && e.target !== exitFsBtn && !exitFsBtn.contains(e.target)) {
+              e.preventDefault();
+            }
+          }, { passive: false });
+          document.addEventListener('gesturestart', function(e) {
+            if (unifiedFullscreenActive) e.preventDefault();
+          }, { passive: false });
+          document.addEventListener('gesturechange', function(e) {
+            if (unifiedFullscreenActive) e.preventDefault();
+          }, { passive: false });
+          window.addEventListener('resize', syncUnifiedFullscreenSize);
+          window.addEventListener('orientationchange', function() {
+            setTimeout(syncUnifiedFullscreenSize, 80);
+            setTimeout(syncUnifiedFullscreenSize, 260);
+          });
+          if (window.visualViewport) {
+            window.visualViewport.addEventListener('resize', syncUnifiedFullscreenSize);
+            window.visualViewport.addEventListener('scroll', syncUnifiedFullscreenSize);
+          }
+          document.addEventListener('keydown', function(e) {
+            if (unifiedFullscreenActive && e.key === 'Escape') {
+              exitUnifiedFullscreen(false);
+            }
+          });
+          syncWindowedSize();
 
           fullscreenButton.onclick = () => {
-            if (isIpadBrowser) {
-              enterIpadInBrowserFullscreen();
+            if (unifiedFullscreenActive) {
+              exitUnifiedFullscreen(false);
             } else {
-              unityInstance.SetFullscreen(1);
+              enterUnifiedFullscreen();
             }
           };
         }).catch((message) => {
