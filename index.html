@@ -211,8 +211,17 @@
       body.nagano-ipad-fullscreen #nagano-exit-fullscreen-btn {
         display: flex;
       }
+      #unity-container {
+        touch-action: none !important;
+        overscroll-behavior: none !important;
+      }
       #unity-canvas {
         background: #061226 !important;
+        touch-action: none !important;
+        overscroll-behavior: none !important;
+        -webkit-user-select: none !important;
+        user-select: none !important;
+        -webkit-tap-highlight-color: transparent !important;
       }
       #unity-loading-bar.nagano-has-loading-guide {
         position: absolute !important;
@@ -369,11 +378,11 @@
       }
 
       var buildUrl = "Build";
-      var loaderUrl = buildUrl + "/Test2Commentary-20261213-160620-802.loader.js";
+      var loaderUrl = buildUrl + "/Test2Commentary-20261219-173415-439.loader.js";
       var config = {
-        dataUrl: buildUrl + "/Test2Commentary-20261213-160620-802.data.unityweb",
-        frameworkUrl: buildUrl + "/Test2Commentary-20261213-160620-802.framework.js.unityweb",
-        codeUrl: buildUrl + "/Test2Commentary-20261213-160620-802.wasm.unityweb",
+        dataUrl: buildUrl + "/Test2Commentary-20261219-173415-439.data.unityweb",
+        frameworkUrl: buildUrl + "/Test2Commentary-20261219-173415-439.framework.js.unityweb",
+        codeUrl: buildUrl + "/Test2Commentary-20261219-173415-439.wasm.unityweb",
         streamingAssetsUrl: "StreamingAssets",
         companyName: "DefaultCompany",
         productName: "Nagano",
